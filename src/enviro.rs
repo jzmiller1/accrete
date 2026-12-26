@@ -483,6 +483,7 @@ fn soft(v: &f64, max: &f64, min: &f64) -> f64 {
     (lim(2.0 * dv / dm - 1.0) + 1.0) / 2.0 * dm + min
 }
 
+/// Sets the average day and night temperatures, and the hottest and coldest of the year.
 pub fn get_day_night_temp_kelvin(planet: &mut Planetesimal) {
     let Planetesimal {
         surface_pressure_bar,
@@ -518,11 +519,11 @@ pub fn get_day_night_temp_kelvin(planet: &mut Planetesimal) {
     let max_temp = soft(&sh, &max, &min);
     let min_temp = soft(&wl, &max, &min);
 
-    if (high_temp - max_temp).abs() > 10.0 || (low_temp - min_temp).abs() > 10.0 {
+    // A planet without air has no surface temperature to start from, and stays at 0.
+    if high_temp.is_finite() && low_temp.is_finite() {
         planet.day_temp_kelvin = float_to_precision(high_temp);
         planet.night_temp_kelvin = float_to_precision(low_temp);
     }
-
     planet.max_temp_kelvin = float_to_precision(max_temp);
     planet.min_temp_kelvin = float_to_precision(min_temp);
 }
@@ -636,6 +637,20 @@ mod tests {
         accrete.planet_e = 0.0;
         let planet = accrete.planet();
         assert!(!planet.is_tidally_locked, "{} hours", planet.day_hours);
+    }
+
+    #[test]
+    fn day_and_night_are_set_when_close_to_the_yearly_extremes() {
+        // On its side, a planet's seasons add little to this formula, so the extremes are close to the averages.
+        let mut planet = body(1.0, 0.0, EARTH_MASS_IN_GRAMS, 6378.0, EARTH_DENSITY, 1.0);
+        planet.surface_temp_kelvin = 288.0;
+        planet.surface_pressure_bar = 1.0;
+        planet.axial_tilt = 90.0;
+        planet.day_hours = 24.0;
+        get_day_night_temp_kelvin(&mut planet);
+        assert!((planet.max_temp_kelvin - planet.day_temp_kelvin).abs() < 10.0);
+        assert!(planet.day_temp_kelvin > 288.0);
+        assert!(planet.night_temp_kelvin > 200.0 && planet.night_temp_kelvin < 288.0);
     }
 
     #[test]
