@@ -466,6 +466,21 @@ pub fn iterate_surface_temp(
     planet.surface_temp_kelvin = float_to_precision(surface_temp_kelvin);
 }
 
+/// Sets the temperature, albedo and ice of a rocky body without air, from the starlight it absorbs and radiates away again over its whole surface. The luminosity is in solar units, the distance from the star in AU. Draws no random numbers.
+///
+/// `sqrt(luminosity)` is where a body gets the sunlight Earth gets, which is what `eff_temp` was scaled to, so this holds for any star. The habitable zone's outer edge, used for bodies with air, is further out and gives too much heat.
+///
+/// Bare rock at the inner edge of orbital zone 2 is about 137 K, cold enough for ice to last in a vacuum. Bodies from there outwards formed with ice (see `kothari_radius`) and keep it on the surface; nearer ones are bare rock. The zone is taken from the distance to the star because a moon's own `orbit_zone` is only a placeholder.
+pub fn airless_surface_temp(planet: &mut Planetesimal, luminosity: &f64, star_distance: &f64) {
+    let icy = orbital_zone(luminosity, *star_distance) > 1;
+    planet.hydrosphere = 0.0;
+    planet.cloud_cover = 0.0;
+    planet.ice_cover = if icy { 1.0 } else { 0.0 };
+    planet.albedo = if icy { AIRLESS_ICE_ALBEDO } else { AIRLESS_ROCKY_ALBEDO };
+    planet.surface_temp_kelvin =
+        float_to_precision(eff_temp(&luminosity.sqrt(), star_distance, &planet.albedo));
+}
+
 /// A body is tidally locked when it turns once per orbit. The day length is in hours, the orbital period in Earth days.
 pub fn check_tidal_lock(day_length: f64, orbital_period: f64) -> bool {
     let year_in_hours = orbital_period * HOURS_PER_DAY;
@@ -662,5 +677,96 @@ mod tests {
         let planet = accrete.planet();
         assert!((3.0..8.0).contains(&planet.density), "{} g/cc", planet.density);
         assert!(planet.day_hours < planet.orbital_period_days * HOURS_PER_DAY);
+    }
+
+    /// The body's environment around a star of this luminosity, whose mass is taken as 1.
+    fn settle(planet: &mut Planetesimal, luminosity: f64) {
+        let ecosphere = (0.8 * luminosity.sqrt(), 1.7 * luminosity.sqrt());
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        planet.derive_planetary_environment(&luminosity, &1.0, &1.0e10, &ecosphere, &mut rng);
+    }
+
+    #[test]
+    fn bodies_without_air_are_as_warm_as_the_real_ones() {
+        // Measured averages: Mercury about 440 K, the Moon about 270 K (it varies with how it is averaged), Ganymede 110 K.
+        for (name, a, grams, range, ice) in [
+            ("Mercury", 0.387, 3.301e26, 430.0..450.0, 0.0),
+            ("Moon", 1.0, 7.342e25, 265.0..280.0, 0.0),
+            ("Ganymede", 5.2, 1.482e26, 95.0..115.0, 1.0),
+        ] {
+            let mut planet = body(a, 0.0, grams, 2000.0, 3.0, 1.0);
+            planet.is_moon = name != "Mercury";
+            planet.orbit_zone = 3;
+            if planet.is_moon {
+                planet.a = 0.005;
+            }
+            planet.distance_to_primary_star = a;
+            settle(&mut planet, 1.0);
+            assert_eq!(planet.surface_pressure_bar, 0.0, "{}", name);
+            let temp = planet.surface_temp_kelvin;
+            assert!(range.contains(&temp), "{}: {} K", name, temp);
+            assert_eq!(planet.ice_cover, ice, "{}", name);
+            assert!(planet.day_temp_kelvin > temp && planet.night_temp_kelvin < temp, "{}", name);
+            assert!(planet.night_temp_kelvin > 0.0, "{}", name);
+        }
+    }
+
+    #[test]
+    fn equal_sunlight_gives_equal_temperature_around_any_star() {
+        for relative in [0.3, 1.0, 3.9, 4.1, 30.0] {
+            let temps = [1.0e-3_f64, 0.05, 1.0, 40.0, 1.0e4].map(|luminosity| {
+                let mut planet = body(1.0, 0.0, 7.342e25, 1737.0, 3.3, 1.0);
+                airless_surface_temp(&mut planet, &luminosity, &(relative * luminosity.sqrt()));
+                planet.surface_temp_kelvin
+            });
+            for temp in temps {
+                assert!((temp / temps[0] - 1.0).abs() < 1.0e-9, "{:?}", temps);
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_that_loses_its_air_loses_its_sea_and_clouds() {
+        let mut planet = body(0.387, 0.0, 3.301e26, 2440.0, 5.43, 1.0);
+        planet.hydrosphere = 0.7;
+        planet.cloud_cover = 0.5;
+        settle(&mut planet, 1.0);
+        assert_eq!((planet.hydrosphere, planet.cloud_cover), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_gas_giant_has_the_temperature_of_its_clouds() {
+        // Sunlight alone gives the real Jupiter about 110 K.
+        let mut jupiter = body(5.2, 0.049, 1.898e30, 71492.0, 1.33, 1.0);
+        jupiter.is_gas_giant = true;
+        settle(&mut jupiter, 1.0);
+        for temp in [
+            jupiter.surface_temp_kelvin,
+            jupiter.day_temp_kelvin,
+            jupiter.night_temp_kelvin,
+        ] {
+            assert!((90.0..120.0).contains(&temp), "{} K", temp);
+        }
+    }
+
+    #[test]
+    fn generated_bodies_have_real_temperatures_around_any_star() {
+        for (seed, mass) in [(1, 0.1), (2, 0.3), (3, 0.8), (4, 1.0), (5, 1.3), (6, 2.1), (7, 18.0)] {
+            let mut accrete = crate::Accrete::new(seed);
+            accrete.stellar_mass = mass;
+            let system = accrete.planetary_system();
+            let bodies = system.planets.iter().flat_map(|p| std::iter::once(p).chain(&p.moons));
+            for b in bodies {
+                let checked = match (b.is_gas_giant, b.surface_pressure_bar == 0.0) {
+                    // Around stars hotter than class F a giant's size, and so its day, is not a number.
+                    (true, _) => vec![b.surface_temp_kelvin],
+                    (_, true) => vec![b.surface_temp_kelvin, b.day_temp_kelvin, b.night_temp_kelvin],
+                    _ => continue,
+                };
+                for temp in checked {
+                    assert!(temp > 0.0 && temp < 5000.0, "star {}: {} K", mass, temp);
+                }
+            }
+        }
     }
 }

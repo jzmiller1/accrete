@@ -198,6 +198,12 @@ impl Planetesimal {
         ecosphere: &(f64, f64),
         rng: &mut dyn RngCore,
     ) {
+        // A moon's `a` is its distance from the planet.
+        let star_distance = if self.is_moon {
+            self.distance_to_primary_star
+        } else {
+            self.a
+        };
         if !self.is_moon {
             self.orbit_zone = orbital_zone(stellar_luminosity, self.a);
         }
@@ -231,7 +237,12 @@ impl Planetesimal {
             self.boiling_point_kelvin = INCREDIBLY_LARGE_NUMBER;
             self.hydrosphere = INCREDIBLY_LARGE_NUMBER;
             self.albedo = about(GAS_GIANT_ALBEDO, 0.1, rng);
-            self.surface_temp_kelvin = INCREDIBLY_LARGE_NUMBER;
+            // Without a surface, the temperature is that of the clouds in the star's light.
+            self.surface_temp_kelvin = float_to_precision(eff_temp(
+                &stellar_luminosity.sqrt(),
+                &star_distance,
+                &self.albedo,
+            ));
         } else {
             self.surface_grav = gravity(&self.surface_accel);
             self.greenhouse_effect = greenhouse(
@@ -256,6 +267,7 @@ impl Planetesimal {
             );
             if self.surface_pressure_bar == 0.0 {
                 self.boiling_point_kelvin = 0.0;
+                airless_surface_temp(self, stellar_luminosity, &star_distance);
             } else {
                 self.boiling_point_kelvin = boiling_point_kelvin(&self.surface_pressure_bar);
                 iterate_surface_temp(self, &ecosphere.1, rng);
